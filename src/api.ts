@@ -73,13 +73,18 @@ async function route(req: Request, env: Env, url: URL, user: User): Promise<Resp
   // --- users (allowlist, admin only) -------------------------------------
   if (path === '/api/users') {
     requireAdmin(user);
+    const superadmin = isSuperadmin(env, user);
     if (method === 'GET') {
+      // Hidden users (added quietly by a superadmin) are listed only for superadmins – admins don't see them at all.
       const { results } = await db
         .prepare(
-          'SELECT id, twitch_login, display_name, avatar_url, role, can_stream, commentator, created_at, last_login_at FROM users ORDER BY role, commentator, twitch_login',
+          `SELECT id, twitch_login, display_name, avatar_url, role, can_stream, commentator, hidden, created_at, last_login_at FROM users
+            ${superadmin ? '' : 'WHERE hidden = 0'} ORDER BY role, commentator, twitch_login`,
         )
-        .all<Record<string, unknown> & { twitch_login: string }>();
-      return json({ users: results.map((u) => ({ ...u, is_superadmin: isSuperadmin(env, u) })) });
+        .all<Record<string, unknown> & { twitch_login: string; hidden: number }>();
+      return json({
+        users: results.map(({ hidden, ...u }) => ({ ...u, is_superadmin: isSuperadmin(env, u), ...(superadmin ? { hidden } : {}) })),
+      });
     }
     if (method === 'POST') {
       const body = await readBody(req);
@@ -87,19 +92,34 @@ async function route(req: Request, env: Env, url: URL, user: User): Promise<Resp
       if (!login) throw new HttpError(400, 'invalid', 'Zadej Twitch login.');
       const role = body.role === 'admin' ? 'admin' : 'member';
       const commentator = body.role === 'commentator' ? 1 : 0; // Komentátor: a member limited to the opposing teams
-      if (role === 'admin' && !isSuperadmin(env, user)) throw new HttpError(403, 'forbidden', 'Admina může přidat jen superadmin.');
+      if (role === 'admin' && !superadmin) throw new HttpError(403, 'forbidden', 'Admina může přidat jen superadmin.');
+      const hidden = superadmin && body.hidden ? 1 : 0; // only a superadmin can add someone quietly
       const res = await db
-        .prepare('INSERT INTO users (twitch_login, role, commentator, added_by) VALUES (?, ?, ?, ?) ON CONFLICT(twitch_login) DO NOTHING')
-        .bind(login, role, commentator, user.id)
+        .prepare('INSERT INTO users (twitch_login, role, commentator, hidden, added_by) VALUES (?, ?, ?, ?, ?) ON CONFLICT(twitch_login) DO NOTHING')
+        .bind(login, role, commentator, hidden, user.id)
         .run();
       if (!res.meta.changes) throw new HttpError(409, 'exists', 'Tenhle uživatel už v seznamu je.');
-      await logActivity(db, actor, 'user.add', 'user', res.meta.last_row_id, { login, role: commentator ? 'commentator' : role });
+      await logActivity(db, actor, 'user.add', 'user', res.meta.last_row_id, { login, role: commentator ? 'commentator' : role, hidden: !!hidden });
       return json({ ok: true }, 201);
+    }
+  }
+  if ((m = path.match(/^\/api\/users\/(\d+)$/)) && (method === 'PATCH' || method === 'DELETE')) {
+    // To anyone but a superadmin a hidden user doesn't exist.
+    if (!isSuperadmin(env, user)) {
+      const h = await db.prepare('SELECT hidden FROM users WHERE id = ?').bind(Number(m[1])).first<{ hidden: number }>();
+      if (h?.hidden) throw new HttpError(404, 'not_found', 'Uživatel neexistuje.');
     }
   }
   if ((m = path.match(/^\/api\/users\/(\d+)$/)) && method === 'PATCH') {
     const body = await readBody(req);
     const id = Number(m[1]);
+    // Hide / show a user on the Uživatelé page – superadmin only.
+    if ('hidden' in body) {
+      if (!isSuperadmin(env, user)) throw new HttpError(403, 'forbidden', 'Skrývat uživatele může jen superadmin.');
+      await db.prepare('UPDATE users SET hidden = ? WHERE id = ?').bind(body.hidden ? 1 : 0, id).run();
+      await logActivity(db, actor, 'user.hidden', 'user', id, { hidden: !!body.hidden });
+      return json({ ok: true });
+    }
     // Role of an existing user: Člen / Komentátor / Admin. Admins switch members and commentators;
     // making someone admin or taking admin away is up to a superadmin. Nobody changes himself or a superadmin.
     if ('role' in body) {

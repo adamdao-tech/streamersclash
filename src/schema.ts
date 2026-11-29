@@ -802,4 +802,8 @@ CREATE TABLE private_identities (
 );
 CREATE INDEX idx_private_identities_owner ON private_identities(owner_user_id);
 `,
+
+  /* 44: users a superadmin added quietly – only superadmins see them on the Uživatelé page, admins don't */ `
+ALTER TABLE users ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;
+`,
 ];
